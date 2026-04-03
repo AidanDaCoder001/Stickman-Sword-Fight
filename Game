@@ -1,0 +1,527 @@
+(() => {
+  const GAME_ID = "stickman-sword-bookmarklet";
+
+  if (window[GAME_ID] && typeof window[GAME_ID].destroy === "function") {
+    window[GAME_ID].destroy();
+    return;
+  }
+
+  const overlay = document.createElement("div");
+  overlay.id = GAME_ID;
+  overlay.setAttribute("role", "dialog");
+  overlay.setAttribute("aria-label", "Stickman sword fight");
+  Object.assign(overlay.style, {
+    position: "fixed",
+    inset: "0",
+    zIndex: "2147483647",
+    background:
+      "radial-gradient(circle at top, rgba(41,63,105,0.92), rgba(6,10,18,0.98) 60%)",
+    backdropFilter: "blur(4px)",
+    cursor: "default",
+    userSelect: "none",
+  });
+
+  const canvas = document.createElement("canvas");
+  Object.assign(canvas.style, {
+    width: "100%",
+    height: "100%",
+    display: "block",
+  });
+  overlay.appendChild(canvas);
+  document.body.appendChild(overlay);
+
+  const ctx = canvas.getContext("2d");
+  const DPR = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+
+  let width = 0;
+  let height = 0;
+  let groundY = 0;
+  let running = true;
+  let ended = false;
+  let winner = "";
+  let lastTime = 0;
+  let flashTimer = 0;
+
+  const keys = new Set();
+
+  const player = createFighter({
+    name: "You",
+    color: "#8be9fd",
+    x: 220,
+    controls: {
+      left: ["a", "ArrowLeft"],
+      right: ["d", "ArrowRight"],
+      jump: ["w", "ArrowUp"],
+      attack: ["j", "/"],
+      heavy: ["k", "Shift"],
+    },
+  });
+
+  const enemy = createFighter({
+    name: "CPU",
+    color: "#ff7b72",
+    x: 780,
+  });
+
+  function createFighter(config) {
+    return {
+      name: config.name,
+      color: config.color,
+      x: config.x,
+      y: 0,
+      vx: 0,
+      vy: 0,
+      facing: config.name === "CPU" ? -1 : 1,
+      width: 28,
+      height: 110,
+      health: 100,
+      moveSpeed: 320,
+      jumpForce: 720,
+      attackTimer: 0,
+      attackType: "",
+      attackDuration: 0,
+      attackCooldown: 0,
+      hitLock: false,
+      hurtTimer: 0,
+      lungeTimer: 0,
+      aiJumpTimer: 0,
+      controls: config.controls || null,
+    };
+  }
+
+  function resize() {
+    width = Math.max(900, window.innerWidth);
+    height = Math.max(520, window.innerHeight);
+    canvas.width = width * DPR;
+    canvas.height = height * DPR;
+    canvas.style.width = `${window.innerWidth}px`;
+    canvas.style.height = `${window.innerHeight}px`;
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+    groundY = window.innerHeight - 88;
+    player.y = Math.min(player.y || groundY, groundY);
+    enemy.y = Math.min(enemy.y || groundY, groundY);
+  }
+
+  function clamp(value, min, max) {
+    return Math.max(min, Math.min(max, value));
+  }
+
+  function keyPressed(list) {
+    return list.some((key) => keys.has(key));
+  }
+
+  function onGround(fighter) {
+    return fighter.y >= groundY - 0.5;
+  }
+
+  function startAttack(fighter, type) {
+    if (fighter.attackCooldown > 0 || fighter.attackTimer > 0 || ended) {
+      return;
+    }
+
+    if (type === "heavy") {
+      fighter.attackType = "heavy";
+      fighter.attackDuration = 0.46;
+      fighter.attackCooldown = 0.52;
+      fighter.lungeTimer = 0.14;
+    } else {
+      fighter.attackType = "slash";
+      fighter.attackDuration = 0.28;
+      fighter.attackCooldown = 0.25;
+      fighter.lungeTimer = 0.08;
+    }
+
+    fighter.attackTimer = fighter.attackDuration;
+    fighter.hitLock = false;
+  }
+
+  function receiveHit(target, damage, direction) {
+    if (target.hurtTimer > 0 || ended) {
+      return;
+    }
+
+    target.health = clamp(target.health - damage, 0, 100);
+    target.vx += direction * damage * 5.5;
+    target.vy = -Math.min(260, 120 + damage * 4);
+    target.hurtTimer = 0.18;
+    flashTimer = 0.08;
+
+    if (target.health <= 0) {
+      ended = true;
+      winner = target === player ? "CPU wins" : "You win";
+    }
+  }
+
+  function attackWindow(fighter) {
+    const progress = 1 - fighter.attackTimer / fighter.attackDuration;
+    if (fighter.attackType === "heavy") {
+      return progress > 0.34 && progress < 0.78;
+    }
+    return progress > 0.2 && progress < 0.62;
+  }
+
+  function tryHit(attacker, defender) {
+    if (attacker.attackTimer <= 0 || attacker.hitLock || !attackWindow(attacker)) {
+      return;
+    }
+
+    const reach = attacker.attackType === "heavy" ? 112 : 88;
+    const dx = defender.x - attacker.x;
+    const dy = Math.abs(defender.y - attacker.y);
+    const inFront = Math.sign(dx || attacker.facing) === attacker.facing;
+    const inRange = Math.abs(dx) < reach && dy < 78;
+
+    if (inFront && inRange) {
+      attacker.hitLock = true;
+      receiveHit(defender, attacker.attackType === "heavy" ? 24 : 14, attacker.facing);
+    }
+  }
+
+  function updatePlayer(dt) {
+    const movingLeft = keyPressed(player.controls.left);
+    const movingRight = keyPressed(player.controls.right);
+    const jumping = keyPressed(player.controls.jump);
+    const moveIntent = (movingRight ? 1 : 0) - (movingLeft ? 1 : 0);
+
+    if (moveIntent !== 0) {
+      player.facing = moveIntent;
+    }
+
+    const speedScale = player.attackType === "heavy" ? 0.4 : 0.72;
+    const grounded = onGround(player);
+    const targetSpeed =
+      player.attackTimer > 0 ? moveIntent * player.moveSpeed * speedScale : moveIntent * player.moveSpeed;
+    const accel = grounded ? 2800 : 1600;
+    player.vx += (targetSpeed - player.vx) * Math.min(1, accel * dt * 0.001);
+
+    if (jumping && grounded) {
+      player.vy = -player.jumpForce;
+    }
+
+    if (keyPressed(player.controls.attack)) {
+      startAttack(player, "slash");
+    }
+    if (keyPressed(player.controls.heavy)) {
+      startAttack(player, "heavy");
+    }
+  }
+
+  function updateAI(dt) {
+    if (ended) {
+      enemy.vx *= 0.92;
+      return;
+    }
+
+    enemy.facing = player.x < enemy.x ? -1 : 1;
+    const dx = player.x - enemy.x;
+    const distance = Math.abs(dx);
+    const grounded = onGround(enemy);
+
+    enemy.aiJumpTimer -= dt;
+
+    if (distance > 96) {
+      const target = Math.sign(dx) * enemy.moveSpeed * 0.82;
+      enemy.vx += (target - enemy.vx) * Math.min(1, 0.13);
+    } else {
+      enemy.vx *= 0.8;
+      if (enemy.attackCooldown <= 0 && enemy.attackTimer <= 0) {
+        startAttack(enemy, distance < 74 && Math.random() < 0.5 ? "heavy" : "slash");
+      }
+    }
+
+    if (
+      grounded &&
+      enemy.aiJumpTimer <= 0 &&
+      ((player.y < enemy.y - 16 && distance < 180) || (distance > 220 && Math.random() < 0.005))
+    ) {
+      enemy.vy = -enemy.jumpForce * 0.92;
+      enemy.aiJumpTimer = 0.8 + Math.random() * 0.6;
+    }
+
+    if (distance < 58 && player.attackTimer > 0 && grounded && Math.random() < 0.06) {
+      enemy.vy = -enemy.jumpForce * 0.72;
+    }
+  }
+
+  function stepFighter(fighter, dt) {
+    fighter.attackTimer = Math.max(0, fighter.attackTimer - dt);
+    fighter.attackCooldown = Math.max(0, fighter.attackCooldown - dt);
+    fighter.hurtTimer = Math.max(0, fighter.hurtTimer - dt);
+
+    if (fighter.lungeTimer > 0) {
+      fighter.lungeTimer = Math.max(0, fighter.lungeTimer - dt);
+      fighter.vx += fighter.facing * (fighter.attackType === "heavy" ? 28 : 18);
+    }
+
+    fighter.vy += 1700 * dt;
+    fighter.x += fighter.vx * dt;
+    fighter.y += fighter.vy * dt;
+
+    if (fighter.y >= groundY) {
+      fighter.y = groundY;
+      fighter.vy = 0;
+    }
+
+    fighter.x = clamp(fighter.x, 80, window.innerWidth - 80);
+    fighter.vx *= fighter.y >= groundY ? 0.82 : 0.985;
+  }
+
+  function drawBackground() {
+    const horizon = groundY - 170;
+    ctx.fillStyle = "rgba(255,255,255,0.03)";
+    for (let i = 0; i < 12; i += 1) {
+      const x = (i / 11) * window.innerWidth;
+      ctx.fillRect(x, horizon + Math.sin(i * 1.7) * 14, 2, groundY - horizon + 40);
+    }
+
+    ctx.fillStyle = "rgba(255,255,255,0.08)";
+    ctx.fillRect(0, groundY, window.innerWidth, 4);
+
+    for (let i = 0; i < window.innerWidth; i += 48) {
+      ctx.fillStyle = i % 96 === 0 ? "rgba(255,255,255,0.06)" : "rgba(255,255,255,0.03)";
+      ctx.fillRect(i, groundY + 4, 26, 10);
+    }
+  }
+
+  function drawHud() {
+    drawBar(38, 28, 280, 16, player.health, player.color, "You");
+    drawBar(window.innerWidth - 318, 28, 280, 16, enemy.health, enemy.color, "CPU", true);
+
+    ctx.fillStyle = "rgba(255,255,255,0.9)";
+    ctx.font = "600 16px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.textAlign = "center";
+    ctx.fillText("A / D move   W jump   J slash   K heavy   R restart   Esc quit", window.innerWidth / 2, 38);
+
+    ctx.font = "700 34px Georgia, serif";
+    ctx.fillStyle = "rgba(255,255,255,0.96)";
+    ctx.fillText("Stickman Blade Duel", window.innerWidth / 2, 82);
+
+    if (ended) {
+      ctx.fillStyle = "rgba(6,10,18,0.62)";
+      ctx.fillRect(window.innerWidth / 2 - 190, window.innerHeight / 2 - 86, 380, 132);
+      ctx.strokeStyle = "rgba(255,255,255,0.12)";
+      ctx.strokeRect(window.innerWidth / 2 - 190, window.innerHeight / 2 - 86, 380, 132);
+
+      ctx.fillStyle = "#fff";
+      ctx.font = "700 40px Georgia, serif";
+      ctx.fillText(winner, window.innerWidth / 2, window.innerHeight / 2 - 12);
+      ctx.font = "500 18px ui-monospace, SFMono-Regular, Menlo, monospace";
+      ctx.fillText("Press R to fight again or Esc to close", window.innerWidth / 2, window.innerHeight / 2 + 28);
+    }
+  }
+
+  function drawBar(x, y, w, h, value, color, label, alignRight = false) {
+    ctx.fillStyle = "rgba(255,255,255,0.09)";
+    ctx.fillRect(x, y, w, h);
+    ctx.fillStyle = color;
+    ctx.fillRect(x, y, (w * value) / 100, h);
+    ctx.strokeStyle = "rgba(255,255,255,0.16)";
+    ctx.strokeRect(x, y, w, h);
+    ctx.fillStyle = "#fff";
+    ctx.font = "700 14px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.textAlign = alignRight ? "right" : "left";
+    ctx.fillText(label, alignRight ? x + w : x, y - 8);
+  }
+
+  function drawFighter(fighter) {
+    const bob = Math.sin(performance.now() * 0.008 + fighter.x * 0.02) * (onGround(fighter) ? 1.5 : 0);
+    const baseX = fighter.x;
+    const baseY = fighter.y + bob;
+    const hurtGlow = fighter.hurtTimer > 0 ? 1 : 0;
+    const torsoTop = { x: baseX, y: baseY - 72 };
+    const hip = { x: baseX, y: baseY - 24 };
+    const head = { x: baseX, y: baseY - 92 };
+    const attackProgress =
+      fighter.attackDuration > 0 && fighter.attackTimer > 0
+        ? 1 - fighter.attackTimer / fighter.attackDuration
+        : 0;
+
+    let swordAngle = fighter.facing === 1 ? -0.9 : Math.PI + 0.9;
+    if (fighter.attackType === "slash" && fighter.attackTimer > 0) {
+      swordAngle = fighter.facing === 1 ? -1.8 + attackProgress * 2.6 : Math.PI + 1.8 - attackProgress * 2.6;
+    } else if (fighter.attackType === "heavy" && fighter.attackTimer > 0) {
+      swordAngle = fighter.facing === 1 ? -2.3 + attackProgress * 3.0 : Math.PI + 2.3 - attackProgress * 3.0;
+    }
+
+    const armReach = fighter.attackType === "heavy" ? 34 : 28;
+    const hand = {
+      x: torsoTop.x + Math.cos(swordAngle) * armReach,
+      y: torsoTop.y + 16 + Math.sin(swordAngle) * armReach,
+    };
+    const swordTip = {
+      x: hand.x + Math.cos(swordAngle) * 52,
+      y: hand.y + Math.sin(swordAngle) * 52,
+    };
+
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.strokeStyle = hurtGlow ? "#fff" : fighter.color;
+    ctx.lineWidth = 5;
+
+    drawSegment(head, { x: head.x, y: head.y + 1 }, 16, fighter.color, hurtGlow);
+
+    ctx.beginPath();
+    ctx.moveTo(torsoTop.x, torsoTop.y);
+    ctx.lineTo(hip.x, hip.y);
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(torsoTop.x, torsoTop.y + 8);
+    ctx.lineTo(baseX - fighter.facing * 20, baseY - 42);
+    ctx.moveTo(torsoTop.x, torsoTop.y + 8);
+    ctx.lineTo(hand.x, hand.y);
+    ctx.stroke();
+
+    const stride = Math.sin(performance.now() * 0.018 + fighter.x * 0.02) * (Math.abs(fighter.vx) > 20 ? 12 : 3);
+    ctx.beginPath();
+    ctx.moveTo(hip.x, hip.y);
+    ctx.lineTo(baseX - 14, baseY + 14 + stride);
+    ctx.moveTo(hip.x, hip.y);
+    ctx.lineTo(baseX + 14, baseY + 14 - stride);
+    ctx.stroke();
+
+    ctx.strokeStyle = "#d7dee9";
+    ctx.lineWidth = fighter.attackType === "heavy" ? 6 : 5;
+    ctx.beginPath();
+    ctx.moveTo(hand.x, hand.y);
+    ctx.lineTo(swordTip.x, swordTip.y);
+    ctx.stroke();
+
+    ctx.strokeStyle = "#f8e16c";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(hand.x - fighter.facing * 6, hand.y + 4);
+    ctx.lineTo(hand.x + fighter.facing * 6, hand.y - 4);
+    ctx.stroke();
+
+    if (attackWindow(fighter)) {
+      ctx.strokeStyle = fighter.color;
+      ctx.lineWidth = fighter.attackType === "heavy" ? 8 : 6;
+      ctx.globalAlpha = 0.16;
+      ctx.beginPath();
+      ctx.arc(hand.x, hand.y, fighter.attackType === "heavy" ? 44 : 30, swordAngle - 0.55, swordAngle + 0.2);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  function drawSegment(center, offset, radius, color, flash) {
+    ctx.beginPath();
+    ctx.arc(center.x, center.y, radius, 0, Math.PI * 2);
+    ctx.strokeStyle = flash ? "#fff" : color;
+    ctx.lineWidth = 5;
+    ctx.stroke();
+  }
+
+  function restart() {
+    player.x = 220;
+    player.y = groundY;
+    player.vx = 0;
+    player.vy = 0;
+    player.facing = 1;
+    player.health = 100;
+    player.attackTimer = 0;
+    player.attackCooldown = 0;
+    player.hurtTimer = 0;
+    player.attackType = "";
+
+    enemy.x = window.innerWidth - 220;
+    enemy.y = groundY;
+    enemy.vx = 0;
+    enemy.vy = 0;
+    enemy.facing = -1;
+    enemy.health = 100;
+    enemy.attackTimer = 0;
+    enemy.attackCooldown = 0;
+    enemy.hurtTimer = 0;
+    enemy.attackType = "";
+
+    ended = false;
+    winner = "";
+  }
+
+  function frame(timestamp) {
+    if (!running) {
+      return;
+    }
+
+    const dt = Math.min(0.033, (timestamp - (lastTime || timestamp)) / 1000);
+    lastTime = timestamp;
+    flashTimer = Math.max(0, flashTimer - dt);
+
+    ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+
+    if (!ended) {
+      updatePlayer(dt);
+      updateAI(dt);
+      stepFighter(player, dt);
+      stepFighter(enemy, dt);
+      tryHit(player, enemy);
+      tryHit(enemy, player);
+    } else {
+      player.vx *= 0.92;
+      enemy.vx *= 0.92;
+      stepFighter(player, dt);
+      stepFighter(enemy, dt);
+    }
+
+    drawBackground();
+    drawFighter(player);
+    drawFighter(enemy);
+    drawHud();
+
+    if (flashTimer > 0) {
+      ctx.fillStyle = "rgba(255,255,255,0.06)";
+      ctx.fillRect(0, 0, window.innerWidth, window.innerHeight);
+    }
+
+    requestAnimationFrame(frame);
+  }
+
+  function handleKeyDown(event) {
+    if (event.repeat && ["j", "k", "/"].includes(event.key)) {
+      return;
+    }
+
+    if (event.key === "Escape") {
+      event.preventDefault();
+      destroy();
+      return;
+    }
+
+    if (event.key.toLowerCase() === "r" && ended) {
+      event.preventDefault();
+      restart();
+      return;
+    }
+
+    const tracked = ["a", "d", "w", "j", "k", "/", "ArrowLeft", "ArrowRight", "ArrowUp", "Shift"];
+    if (tracked.includes(event.key) || tracked.includes(event.key.toLowerCase())) {
+      event.preventDefault();
+      keys.add(event.key);
+      keys.add(event.key.toLowerCase());
+    }
+  }
+
+  function handleKeyUp(event) {
+    keys.delete(event.key);
+    keys.delete(event.key.toLowerCase());
+  }
+
+  function destroy() {
+    running = false;
+    window.removeEventListener("resize", resize);
+    window.removeEventListener("keydown", handleKeyDown, true);
+    window.removeEventListener("keyup", handleKeyUp, true);
+    overlay.remove();
+    delete window[GAME_ID];
+  }
+
+  resize();
+  restart();
+  window.addEventListener("resize", resize);
+  window.addEventListener("keydown", handleKeyDown, true);
+  window.addEventListener("keyup", handleKeyUp, true);
+  window[GAME_ID] = { destroy };
+  requestAnimationFrame(frame);
+})();
